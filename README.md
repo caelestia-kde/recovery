@@ -12,7 +12,7 @@ Tests are split in two ways:
 - **Unit Tests**: live inside source files (`*.rs`) directly.
 - **Integration Tests**: for whole crates and compiled binaries.
 
-App version is tracked in [Cargo.toml](/Cargo.toml).
+App & min. Shell version is tracked in [Cargo.toml](/Cargo.toml).
 
 ## Contributing
 
