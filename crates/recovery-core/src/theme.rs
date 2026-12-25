@@ -1,9 +1,12 @@
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
+use tokio::sync::mpsc;
 
 use crate::context::{MAX_STATE_BYTES, read_bounded};
 
@@ -826,6 +829,63 @@ pub async fn reload_if_changed(
     .await
     .ok()
     .flatten()
+}
+
+pub struct ThemeWatcher {
+    _watcher: RecommendedWatcher,
+}
+
+const THEME_DEBOUNCE: Duration = Duration::from_millis(80);
+
+pub fn start_theme_watcher(
+    paths: &[PathBuf],
+) -> Result<(ThemeWatcher, mpsc::Receiver<()>), notify::Error> {
+    let mut watched_dirs = HashSet::new();
+    let mut target_files = HashSet::new();
+    for path in paths {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            target_files.insert((parent.to_path_buf(), name.to_os_string()));
+            if parent.is_dir() {
+                watched_dirs.insert(parent.to_path_buf());
+            }
+        }
+    }
+
+    let (tx, rx) = mpsc::channel(4);
+    let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+        let Ok(event) = res else {
+            return;
+        };
+        if matches!(event.kind, EventKind::Access(_)) {
+            return;
+        }
+        let matches = event.paths.iter().any(|p| {
+            matches!(
+                (p.parent(), p.file_name()),
+                (Some(parent), Some(name))
+                    if target_files.contains(&(parent.to_path_buf(), name.to_os_string()))
+            )
+        });
+        if matches {
+            let _ = tx.try_send(());
+        }
+    })?;
+
+    for dir in watched_dirs {
+        // Skip individual unreadable directories so one missing path never disables live theme updates.
+        let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
+    }
+
+    Ok((ThemeWatcher { _watcher: watcher }, rx))
+}
+
+pub async fn next_theme_change(rx: &mut mpsc::Receiver<()>) -> bool {
+    if rx.recv().await.is_none() {
+        return false;
+    }
+    tokio::time::sleep(THEME_DEBOUNCE).await;
+    while rx.try_recv().is_ok() {}
+    true
 }
 
 #[cfg(test)]
