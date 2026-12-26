@@ -49,4 +49,4 @@ cargo audit
 
 ## Releases
 
-Normal pushes to `main` and `dev` run CI only. Bumping `version` (`X.Y.Z`) under `[workspace.package]` in `Cargo.toml` and merging to `main` triggers `.github/workflows/release.yml` to build `x86_64` and `aarch64` binaries and publish `vX.Y.Z`.
+Normal pushes to `main` run CI only. Bumping `version` (`X.Y.Z`) under `[workspace.package]` in `Cargo.toml` and merging to `main` triggers `.github/workflows/release.yml` to build `x86_64` and `aarch64` binaries and publish `vX.Y.Z`.

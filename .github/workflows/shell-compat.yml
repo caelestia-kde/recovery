@@ -1,0 +1,152 @@
+name: Shell Compatibility Check
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "crates/**"
+      - ".github/workflows/shell-compat.yml"
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "crates/**"
+      - ".github/workflows/shell-compat.yml"
+  workflow_dispatch:
+    inputs:
+      shell_ref:
+        description: Optional caelestia-kde/caelestia tag or branch to check instead of min_shell_version
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-shell-contract:
+    name: Validate min_shell_version contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout recovery
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: recovery
+          persist-credentials: false
+
+      - name: Read min_shell_version
+        id: meta
+        env:
+          SHELL_REF_INPUT: ${{ inputs.shell_ref }}
+        run: |
+          set -euo pipefail
+          min_ver="$(sed -nE '/^\[workspace\.metadata\.caelestia\]/,/^\[/{s/\r$//; s/^min_shell_version[[:space:]]*=[[:space:]]*"([^"]+)"[[:space:]]*$/\1/p;}' recovery/Cargo.toml | head -n 1)"
+          if [[ ! "${min_ver:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::min_shell_version must match vX.Y.Z, got: ${min_ver:-missing}"
+            exit 1
+          fi
+          target_ref="$min_ver"
+          if [[ -n "${SHELL_REF_INPUT:-}" ]]; then
+            if [[ ! "$SHELL_REF_INPUT" =~ ^[A-Za-z0-9._/-]+$ || "$SHELL_REF_INPUT" == -* || "$SHELL_REF_INPUT" == *..* ]]; then
+              echo "::error::Invalid shell_ref input: $SHELL_REF_INPUT"
+              exit 1
+            fi
+            target_ref="$SHELL_REF_INPUT"
+          fi
+          echo "min_shell_version=$min_ver" >> "$GITHUB_OUTPUT"
+          echo "shell_ref=$target_ref" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout caelestia at target ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: caelestia-kde/caelestia
+          ref: ${{ steps.meta.outputs.shell_ref }}
+          path: caelestia
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/version.env
+            /shell/scripts/shell-health.sh
+            /shell/scripts/crash-report.sh
+            /shell/scripts/shell-doctor.py
+            /shell/scripts/doctor/
+
+      - name: Check shell scripts and runtime contracts
+        env:
+          MIN_SHELL_VERSION: ${{ steps.meta.outputs.min_shell_version }}
+          SHELL_REF: ${{ steps.meta.outputs.shell_ref }}
+        run: |
+          set -euo pipefail
+          shell_root="caelestia"
+          scripts_dir="$shell_root/shell/scripts"
+
+          env_ver="$(sed -nE 's/\r$//; s/^[[:space:]]*VERSION[[:space:]]*=[[:space:]]*//p' "$shell_root/.github/version.env" | head -n 1)"
+          echo "Checking recovery contract against caelestia ref=$SHELL_REF (version.env VERSION=${env_ver:-missing}, min_shell_version=$MIN_SHELL_VERSION)"
+          if [[ "$SHELL_REF" == "$MIN_SHELL_VERSION" && "$env_ver" != "$MIN_SHELL_VERSION" ]]; then
+            echo "::error::caelestia tag $MIN_SHELL_VERSION reports VERSION=$env_ver in .github/version.env"
+            exit 1
+          fi
+
+          for rel in shell-health.sh shell-doctor.py crash-report.sh; do
+            file="$scripts_dir/$rel"
+            if [[ ! -f "$file" || -L "$file" ]]; then
+              echo "::error::Missing or symlinked shell contract script: $rel (bump min_shell_version if moved)"
+              exit 1
+            fi
+          done
+
+          bash -n "$scripts_dir/shell-health.sh" "$scripts_dir/crash-report.sh"
+          for sub in safe-mode ack clear; do
+            if ! grep -qE "^[[:space:]]*${sub}\)" "$scripts_dir/shell-health.sh"; then
+              echo "::error::shell-health.sh is missing subcommand '$sub' at $SHELL_REF (bump min_shell_version)"
+              exit 1
+            fi
+          done
+
+          doctor_help="$(python3 "$scripts_dir/shell-doctor.py" --help)"
+          for flag in --json --dry-run --fix --auto-fix; do
+            if [[ "$doctor_help" != *"$flag"* ]]; then
+              echo "::error::shell-doctor.py is missing flag '$flag' at $SHELL_REF (bump min_shell_version)"
+              exit 1
+            fi
+          done
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          mkdir -p "$tmp/home/.config/quickshell/caelestia" "$tmp/state/caelestia" "$tmp/runtime"
+          chmod 700 "$tmp/runtime"
+          printf 'VERSION=%s\n' "$MIN_SHELL_VERSION" > "$tmp/home/.config/quickshell/caelestia/.current_version"
+
+          set +e
+          doctor_out="$(HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/home/.config" XDG_STATE_HOME="$tmp/state" XDG_RUNTIME_DIR="$tmp/runtime" \
+            python3 "$scripts_dir/shell-doctor.py" --json 2>"$tmp/doctor.err")"
+          doctor_rc=$?
+          set -e
+          if [[ "$doctor_rc" -ne 0 && "$doctor_rc" -ne 1 ]]; then
+            echo "::error::shell-doctor.py --json exited with $doctor_rc: $(cat "$tmp/doctor.err")"
+            exit 1
+          fi
+          python3 -c '
+          import json, sys
+          data = json.loads(sys.stdin.read())
+          schema = data.get("schema")
+          if schema != 1:
+              sys.exit(f"unsupported doctor schema: {schema!r} (bump min_shell_version)")
+          checks = data.get("checks", [])
+          print(f"shell-doctor.py schema={schema}, checks={len(checks)}")
+          ' <<< "$doctor_out"
+
+          report_out="$(HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/home/.config" XDG_STATE_HOME="$tmp/state" XDG_RUNTIME_DIR="$tmp/runtime" \
+            CAELESTIA_SHELL_CONFIG="$tmp/home/.config/quickshell/caelestia/shell.qml" \
+            bash "$scripts_dir/crash-report.sh")"
+          if [[ "$report_out" != *"- Version:"* ]]; then
+            echo "::error::crash-report.sh output did not include '- Version:' at $SHELL_REF (bump min_shell_version)"
+            exit 1
+          fi
+          echo "Shell contract check passed for $SHELL_REF."
