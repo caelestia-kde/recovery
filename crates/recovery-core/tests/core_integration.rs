@@ -236,3 +236,31 @@ async fn run_bounded_command_handles_large_stderr_and_timeout()
     assert!(matches!(timed, Err(RecoveryError::Timeout { .. })));
     Ok(())
 }
+
+#[tokio::test]
+async fn theme_watcher_detects_atomic_rename_and_ignores_unrelated_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    use recovery_core::theme::{next_theme_change, start_theme_watcher};
+
+    let tmp = TempDir::new("theme-watch")?;
+    let scheme = tmp.path().join("scheme.json");
+    let other = tmp.path().join("unrelated.txt");
+    fs::write(&scheme, r#"{"mode":"dark"}"#)?;
+
+    let (_watcher, mut rx) = start_theme_watcher(std::slice::from_ref(&scheme))?;
+
+    fs::write(&other, "ignore me")?;
+    let unrelated = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await;
+    assert!(
+        unrelated.is_err(),
+        "unrelated file must not trigger theme reload"
+    );
+
+    let staging = tmp.path().join("scheme.json.tmp");
+    fs::write(&staging, r#"{"mode":"light"}"#)?;
+    fs::rename(&staging, &scheme)?;
+
+    let changed = tokio::time::timeout(Duration::from_secs(2), next_theme_change(&mut rx)).await?;
+    assert!(changed, "atomic rename onto scheme.json must notify");
+    Ok(())
+}

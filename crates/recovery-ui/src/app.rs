@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use iced::widget::{container, row, stack};
@@ -125,6 +126,20 @@ pub struct RecoveryApp {
     last_frame: Option<Instant>,
     window_width: f32,
     window_height: f32,
+}
+
+fn theme_watch_subscription(
+    targets: &[PathBuf; 4],
+) -> std::pin::Pin<Box<dyn iced::futures::Stream<Item = Message> + Send>> {
+    let paths = targets.to_vec();
+    Box::pin(iced::stream::channel(4, async move |mut output| {
+        let Ok((_watcher, mut rx)) = core_theme::start_theme_watcher(&paths) else {
+            return;
+        };
+        while core_theme::next_theme_change(&mut rx).await {
+            let _ = output.try_send(Message::CheckThemeReload);
+        }
+    }))
 }
 
 impl RecoveryApp {
@@ -362,13 +377,20 @@ impl RecoveryApp {
             },
             _ => None,
         });
+        let theme_targets = [
+            self.paths.scheme_json.clone(),
+            self.paths.kdeglobals.clone(),
+            self.paths.shell_json.clone(),
+            self.paths.tokens_json.clone(),
+        ];
+        let theme_watch = Subscription::run_with(theme_targets, theme_watch_subscription);
         let drifting =
             self.route.top_level() == Tab::Home && self.is_running() && self.theme.anim_enabled();
         if drifting || self.any_anim_active() {
             let frames = window::frames().map(Message::Frame);
-            Subscription::batch([win_events, keys, frames])
+            Subscription::batch([win_events, keys, theme_watch, frames])
         } else {
-            Subscription::batch([win_events, keys])
+            Subscription::batch([win_events, keys, theme_watch])
         }
     }
 

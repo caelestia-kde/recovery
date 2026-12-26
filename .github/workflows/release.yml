@@ -60,6 +60,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      min_shell_version: ${{ steps.version.outputs.min_shell_version }}
       release_exists: ${{ steps.state.outputs.exists }}
       dry_run: ${{ needs.guard.outputs.dry_run }}
     steps:
@@ -85,6 +86,20 @@ jobs:
           fi
 
           echo "version=v${cargo_ver}" >> "$GITHUB_OUTPUT"
+
+          min_shell_ver="$(sed -nE '/^\[workspace\.metadata\.caelestia\]/,/^\[/ s/^min_shell_version[[:space:]]*=[[:space:]]*"([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+
+          if [[ -z "${min_shell_ver:-}" ]]; then
+            echo "::error::min_shell_version is missing in [workspace.metadata.caelestia] of Cargo.toml"
+            exit 1
+          fi
+
+          if [[ ! "$min_shell_ver" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::min_shell_version must match vX.Y.Z, got: $min_shell_ver"
+            exit 1
+          fi
+
+          echo "min_shell_version=${min_shell_ver}" >> "$GITHUB_OUTPUT"
 
       - name: Check existing release
         id: state
@@ -226,6 +241,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          MIN_SHELL_VERSION: ${{ needs.prepare.outputs.min_shell_version }}
         run: |
           set -euo pipefail
           if release_response="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$VERSION" --jq '.tag_name' 2>&1)" && [[ -n "$release_response" ]]; then
@@ -251,6 +267,8 @@ jobs:
 
           last_tag="$(git describe --tags --abbrev=0 --match 'v*' --exclude "$VERSION" 2>/dev/null || true)"
           {
+            echo "**Minimum Caelestia Shell Version:** \`$MIN_SHELL_VERSION\`"
+            echo
             echo "### What's New in $VERSION"
             echo
             if [[ -n "$last_tag" ]]; then
@@ -286,8 +304,12 @@ jobs:
           merge-multiple: true
 
       - name: Verify checksums
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          MIN_SHELL_VERSION: ${{ needs.prepare.outputs.min_shell_version }}
         run: |
           set -euo pipefail
+          echo "Release: $VERSION (Minimum Caelestia Shell Version: $MIN_SHELL_VERSION)"
           cd dist
           shopt -s nullglob
           checksums=(./*.sha256)
