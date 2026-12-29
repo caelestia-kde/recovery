@@ -148,6 +148,16 @@ pub async fn fetch_unit_status(paths: &RecoveryPaths) -> Result<UnitStatus, Reco
     Ok(UnitStatus::from_systemctl_output(&output.stdout))
 }
 
+pub async fn fetch_unit_status_after(
+    paths: &RecoveryPaths,
+    delay: Duration,
+) -> Result<UnitStatus, RecoveryError> {
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    fetch_unit_status(paths).await
+}
+
 pub async fn restart_shell(paths: &RecoveryPaths) -> Result<String, RecoveryError> {
     let unit = validate_unit_name(&paths.unit)?;
     let _ = run_bounded_command(

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iced::widget::{container, row, stack};
 use iced::{Border, Color, Element, Length, Padding, Subscription, Task, Theme, keyboard, window};
@@ -76,7 +76,7 @@ pub enum Message {
     ShortcutTab(Tab),
     ShortcutRefresh,
     Frame(Instant),
-    UnitStatusLoaded(Result<UnitStatus, String>),
+    UnitStatusLoaded(u64, Result<UnitStatus, String>),
     DoctorLoaded(u64, Result<DoctorReport, String>),
     LogsLoaded(u64, Result<Vec<LogEntry>, String>),
 }
@@ -88,6 +88,8 @@ pub struct RecoveryApp {
     pub route: Route,
     pub unit_status: Option<UnitStatus>,
     pub unit_failed: bool,
+    unit_req_id: u64,
+    pending_restart_verify: bool,
     pub doctor: Option<DoctorReport>,
     pub doctor_busy: bool,
     pub doctor_dry_run: bool,
@@ -178,6 +180,8 @@ impl RecoveryApp {
             route: Route::Home,
             unit_status: None,
             unit_failed: false,
+            unit_req_id: 0,
+            pending_restart_verify: false,
             doctor: None,
             doctor_busy: true,
             doctor_dry_run: false,
@@ -236,7 +240,7 @@ impl RecoveryApp {
                         .await
                         .map_err(|e| e.to_string())
                 },
-                Message::UnitStatusLoaded,
+                |res| Message::UnitStatusLoaded(0, res),
             ),
             Task::perform(
                 async move { doctor::run_scan(&p2).await.map_err(|e| e.to_string()) },
@@ -376,6 +380,49 @@ impl RecoveryApp {
         self.home_badge_color_t = AnimValue::snapped(0.0);
         self.home_badge_color_t
             .start_typed(1.0, hints, AnimType::Color);
+    }
+
+    #[must_use]
+    pub const fn is_restarting(&self) -> bool {
+        self.pending_restart_verify
+    }
+
+    fn next_unit_req_id(&mut self) -> u64 {
+        self.unit_req_id = self.unit_req_id.wrapping_add(1);
+        self.unit_req_id
+    }
+
+    fn refresh_unit_status_task(&mut self) -> Task<Message> {
+        let req_id = self.next_unit_req_id();
+        let p = self.paths.clone();
+        Task::perform(
+            async move {
+                actions::fetch_unit_status(&p)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            move |res| Message::UnitStatusLoaded(req_id, res),
+        )
+    }
+
+    fn verify_unit_status_tasks(&mut self) -> Task<Message> {
+        let req_id = self.next_unit_req_id();
+        let delays = [
+            Duration::from_millis(1500),
+            Duration::from_millis(3500),
+            Duration::from_millis(6000),
+        ];
+        Task::batch(delays.into_iter().map(|delay| {
+            let p = self.paths.clone();
+            Task::perform(
+                async move {
+                    actions::fetch_unit_status_after(&p, delay)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
+                move |res| Message::UnitStatusLoaded(req_id, res),
+            )
+        }))
     }
 
     fn theme_reload_task(&self) -> Task<Message> {
@@ -745,6 +792,7 @@ impl RecoveryApp {
                 });
             }
             Message::RestartShell => {
+                self.pending_restart_verify = true;
                 let p = self.begin_system_action();
                 return Task::perform(
                     async move { actions::restart_shell(&p).await.map_err(|e| e.to_string()) },
@@ -752,6 +800,7 @@ impl RecoveryApp {
                 );
             }
             Message::StopShell => {
+                self.pending_restart_verify = false;
                 let p = self.begin_system_action();
                 return Task::perform(
                     async move { actions::stop_shell(&p).await.map_err(|e| e.to_string()) },
@@ -759,6 +808,7 @@ impl RecoveryApp {
                 );
             }
             Message::TurnPluginsOn => {
+                self.pending_restart_verify = true;
                 let p = self.begin_system_action();
                 return Task::perform(
                     async move {
@@ -882,6 +932,7 @@ impl RecoveryApp {
                 self.system_manual_cmd = None;
                 match dialog {
                     SystemDialog::Kill => {
+                        self.pending_restart_verify = false;
                         let p = self.begin_system_action();
                         return Task::perform(
                             async move { actions::kill_shell(&p).await.map_err(|e| e.to_string()) },
@@ -929,20 +980,20 @@ impl RecoveryApp {
             }
             Message::SystemActionDone(res) => {
                 self.system_busy = false;
+                let ok = res.is_ok();
                 self.system_status = Some(match res {
                     Ok(msg) => msg,
                     Err(err) => err,
                 });
                 self.ledger = ledger::read_ledger(&self.paths);
-                let p = self.paths.clone();
-                return Task::perform(
-                    async move {
-                        actions::fetch_unit_status(&p)
-                            .await
-                            .map_err(|e| e.to_string())
-                    },
-                    Message::UnitStatusLoaded,
-                );
+                let verify = self.pending_restart_verify && ok;
+                self.pending_restart_verify = false;
+                if verify {
+                    // Type=exec restarts return before QML finishes loading; poll after a settle
+                    // window so a shell that crashes during startup does not flash green.
+                    return self.verify_unit_status_tasks();
+                }
+                return self.refresh_unit_status_task();
             }
             Message::WindowResized(w, h) => {
                 self.window_width = w;
@@ -976,15 +1027,7 @@ impl RecoveryApp {
                     }
                     Tab::Home | Tab::System => {
                         self.ledger = ledger::read_ledger(&self.paths);
-                        let p = self.paths.clone();
-                        Task::perform(
-                            async move {
-                                actions::fetch_unit_status(&p)
-                                    .await
-                                    .map_err(|e| e.to_string())
-                            },
-                            Message::UnitStatusLoaded,
-                        )
+                        self.refresh_unit_status_task()
                     }
                     Tab::Doctor => Task::none(),
                 };
@@ -1028,23 +1071,32 @@ impl RecoveryApp {
                 }
                 self.last_frame = Some(now);
             }
-            Message::UnitStatusLoaded(Ok(status)) => {
+            Message::UnitStatusLoaded(req_id, Ok(status)) => {
+                if req_id != self.unit_req_id {
+                    return Task::none();
+                }
                 let prev_colors = self.displayed_home_colors();
                 let was_running = self.is_running();
                 let first_load = self.unit_status.is_none() && !self.unit_failed;
                 let now_running = status.is_running();
+                self.ledger = ledger::read_ledger(&self.paths);
                 self.unit_status = Some(status);
                 self.unit_failed = false;
                 if first_load || was_running != now_running {
                     self.trigger_home_badge_anim(prev_colors);
                 }
             }
-            Message::UnitStatusLoaded(Err(_)) => {
+            Message::UnitStatusLoaded(req_id, Err(_)) => {
+                if req_id != self.unit_req_id {
+                    return Task::none();
+                }
                 let prev_colors = self.displayed_home_colors();
+                let was_running = self.is_running();
                 let first_load = self.unit_status.is_none() && !self.unit_failed;
+                self.ledger = ledger::read_ledger(&self.paths);
                 self.unit_status = None;
                 self.unit_failed = true;
-                if first_load {
+                if first_load || was_running {
                     self.trigger_home_badge_anim(prev_colors);
                 }
             }

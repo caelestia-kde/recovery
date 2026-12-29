@@ -44,7 +44,7 @@ pub struct UnitStatus {
 impl UnitStatus {
     #[must_use]
     pub fn is_running(&self) -> bool {
-        self.active_state == "active"
+        self.active_state == "active" && (self.sub_state.is_empty() || self.sub_state == "running")
     }
 
     #[must_use]
@@ -263,5 +263,22 @@ mod tests {
         let (title, body) = recovery_text("rolled-back", "1234567");
         assert!(title.contains("rolled back"));
         assert!(body.contains("1234567"));
+    }
+
+    #[test]
+    fn unit_status_requires_active_and_running_substate() {
+        let ok = UnitStatus::from_systemctl_output("ActiveState=active\nSubState=running\n");
+        assert!(ok.is_running());
+
+        let restarting =
+            UnitStatus::from_systemctl_output("ActiveState=activating\nSubState=auto-restart\n");
+        assert!(!restarting.is_running());
+
+        let deactivating =
+            UnitStatus::from_systemctl_output("ActiveState=active\nSubState=deactivating\n");
+        assert!(!deactivating.is_running());
+
+        let failed = UnitStatus::from_systemctl_output("ActiveState=failed\nSubState=failed\n");
+        assert!(!failed.is_running());
     }
 }

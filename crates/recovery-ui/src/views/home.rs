@@ -185,7 +185,11 @@ fn hero_card<'a>(app: &'a RecoveryApp) -> Element<'a, Message> {
             t,
             ButtonVariant::Primary,
             IconKind::Restart,
-            "Restart shell",
+            if app.system_busy && app.is_restarting() {
+                "Restarting..."
+            } else {
+                "Restart shell"
+            },
             (!app.system_busy).then_some(Message::RestartShell),
         ));
     }
