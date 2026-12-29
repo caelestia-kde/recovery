@@ -4,6 +4,7 @@ use iced::{Element, Length, Padding};
 
 use crate::app::Message;
 use crate::components::buttons::{NavItemRow, nexus_nav_item};
+use crate::components::motion::lerp_color;
 use crate::components::rows::connected_divider;
 use crate::routes::{NAV_PAGES, Tab};
 use crate::theme::UiTheme;
@@ -35,19 +36,30 @@ pub fn content_pane_size(window_width: f32, window_height: f32) -> (f32, f32) {
     (w, h)
 }
 
-pub fn sidebar<'a>(theme: &UiTheme, active: Tab, window_width: f32) -> Element<'a, Message> {
+pub fn sidebar<'a>(
+    theme: &UiTheme,
+    active: Tab,
+    prev: Tab,
+    nav_active_t: f32,
+    window_width: f32,
+) -> Element<'a, Message> {
     let mut group_col = Column::new().spacing(0).width(Length::Fill);
     let divider_bg = theme.surface_container_high();
     let count = NAV_PAGES.len();
+    let t = nav_active_t.clamp(0.0, 1.0);
 
     for (i, spec) in NAV_PAGES.iter().enumerate() {
-        let is_active = active == spec.tab;
+        let active_t = if active == spec.tab && prev == spec.tab {
+            1.0
+        } else if active == spec.tab {
+            t
+        } else if prev == spec.tab {
+            1.0 - t
+        } else {
+            0.0
+        };
         if i > 0 {
-            let line_bg = if is_active {
-                theme.secondary_container()
-            } else {
-                divider_bg
-            };
+            let line_bg = lerp_color(divider_bg, theme.secondary_container(), active_t);
             group_col = group_col.push(connected_divider(theme, line_bg));
         }
         group_col = group_col.push(nexus_nav_item(
@@ -56,7 +68,7 @@ pub fn sidebar<'a>(theme: &UiTheme, active: Tab, window_width: f32) -> Element<'
                 kind: spec.icon,
                 title: spec.title,
                 subtitle: spec.subtitle,
-                active: is_active,
+                active_t,
                 first: i == 0,
                 last: i + 1 == count,
             },

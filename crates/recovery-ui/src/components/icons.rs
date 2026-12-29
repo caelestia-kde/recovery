@@ -1,4 +1,4 @@
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::OnceLock;
 
 use iced::advanced::graphics::text::font_system;
@@ -99,6 +99,60 @@ pub fn icon<'a, M: 'a>(kind: IconKind, size: f32, color: Color) -> Element<'a, M
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .into()
+}
+
+pub fn chevron_rotated<'a, M: 'a>(size: f32, color: Color, progress: f32) -> Element<'a, M> {
+    let t = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Canvas::new(RotatedChevronProgram {
+        color,
+        angle: t * FRAC_PI_2,
+    })
+    .width(Length::Fixed(size))
+    .height(Length::Fixed(size))
+    .into()
+}
+
+struct RotatedChevronProgram {
+    color: Color,
+    angle: f32,
+}
+
+impl<M> canvas::Program<M> for RotatedChevronProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let s = w.min(h);
+        let sw = (s * 0.13).max(1.35);
+        let stroke = Stroke::default()
+            .with_width(sw)
+            .with_line_cap(LineCap::Round)
+            .with_line_join(LineJoin::Round)
+            .with_color(self.color);
+
+        frame.translate(iced::Vector::new(w * 0.5, h * 0.5));
+        frame.rotate(self.angle);
+        let chev = Path::new(|b| {
+            b.move_to(Point::new(-w * 0.14, -h * 0.26));
+            b.line_to(Point::new(w * 0.14, 0.0));
+            b.line_to(Point::new(-w * 0.14, h * 0.26));
+        });
+        frame.stroke(&chev, stroke);
+        vec![frame.into_geometry()]
+    }
 }
 
 struct IconProgram {

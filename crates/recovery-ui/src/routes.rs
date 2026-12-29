@@ -12,6 +12,18 @@ pub enum Tab {
     System,
 }
 
+impl Tab {
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Home => 0,
+            Self::Logs => 1,
+            Self::Doctor => 2,
+            Self::System => 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
     Home,

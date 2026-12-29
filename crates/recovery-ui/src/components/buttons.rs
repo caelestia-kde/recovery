@@ -2,6 +2,7 @@ use iced::widget::{Column, Row, button, text};
 use iced::{Alignment, Border, Color, Element, Length, Padding};
 
 use crate::components::icons::{IconKind, icon};
+use crate::components::motion::lerp_color;
 use crate::components::rows::connected_slot_radius;
 use crate::components::sidebar::ROW_HORIZONTAL_PADDING;
 use crate::theme::UiTheme;
@@ -10,7 +11,7 @@ pub struct NavItemRow {
     pub kind: IconKind,
     pub title: &'static str,
     pub subtitle: &'static str,
-    pub active: bool,
+    pub active_t: f32,
     pub first: bool,
     pub last: bool,
 }
@@ -72,20 +73,37 @@ fn pill_button_inner<'a, M: Clone + 'a>(
     } else {
         text_el.into()
     };
+    let is_text = matches!(variant, ButtonVariant::Text);
+    let motion = theme.motion();
     let mut btn = button(content)
         .padding(Padding::from([10.0, 18.0]))
         .style(move |_, status| {
+            let pressed = matches!(status, button::Status::Pressed);
             let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            let eff_bg = if hover {
-                Some(bg.unwrap_or(Color { a: 0.12, ..fg }))
+            let eff_bg = match (bg, hover, pressed) {
+                (Some(base), true, true) => Some(lerp_color(base, fg, motion.press_tint)),
+                (Some(base), true, false) => Some(lerp_color(base, fg, motion.hover_tint)),
+                (Some(base), false, _) => Some(base),
+                (None, true, true) => Some(Color {
+                    a: motion.press_tint,
+                    ..fg
+                }),
+                (None, true, false) => Some(Color {
+                    a: motion.hover_tint,
+                    ..fg
+                }),
+                (None, false, _) => None,
+            };
+            let radius = if !is_text && pressed {
+                motion.pressed_radius
             } else {
-                bg
+                motion.full_radius
             };
             button::Style {
                 background: eff_bg.map(Into::into),
                 text_color: fg,
                 border: Border {
-                    radius: 999.0.into(),
+                    radius: radius.into(),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -160,38 +178,35 @@ pub fn nexus_nav_item<'a, M: Clone + 'a>(
         kind,
         title,
         subtitle,
-        active,
+        active_t,
         first,
         last,
     } = item;
-    let bg = if active {
-        theme.secondary_container()
-    } else {
-        theme.surface_container_high()
-    };
-    let hover_bg = if active {
-        theme.secondary_container()
-    } else {
-        theme.surface_container_highest()
-    };
-    let fg = if active {
-        theme.on_secondary_container()
-    } else {
-        theme.on_surface_variant()
-    };
-    let title_fg = if active {
-        theme.on_secondary_container()
-    } else {
-        theme.on_surface()
-    };
-    let sub_fg = if active {
+    let k = active_t.clamp(0.0, 1.0);
+    let bg = lerp_color(
+        theme.surface_container_high(),
+        theme.secondary_container(),
+        k,
+    );
+    let hover_bg = lerp_color(
+        theme.surface_container_highest(),
+        theme.secondary_container(),
+        k,
+    );
+    let fg = lerp_color(
+        theme.on_surface_variant(),
+        theme.on_secondary_container(),
+        k,
+    );
+    let title_fg = lerp_color(theme.on_surface(), theme.on_secondary_container(), k);
+    let sub_fg = lerp_color(
+        theme.on_surface_variant(),
         Color {
             a: 0.85,
             ..theme.on_secondary_container()
-        }
-    } else {
-        theme.on_surface_variant()
-    };
+        },
+        k,
+    );
 
     let radius = connected_slot_radius(first, last);
 

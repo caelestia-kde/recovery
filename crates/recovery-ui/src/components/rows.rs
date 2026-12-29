@@ -4,7 +4,7 @@ use iced::border::Radius;
 use iced::widget::{Column, Row, Space, button, container, text};
 use iced::{Alignment, Border, Color, Element, Length, Padding};
 
-use crate::components::icons::{IconKind, icon};
+use crate::components::icons::{IconKind, chevron_rotated, icon};
 use crate::components::sidebar::{CONNECTED_RADIUS, ROW_HORIZONTAL_PADDING};
 use crate::theme::UiTheme;
 
@@ -116,6 +116,37 @@ pub fn connected_row_with_trailing<'a, M: Clone + 'a>(
     chevron: IconKind,
     trailing: Option<Element<'a, M>>,
 ) -> Element<'a, M> {
+    connected_row_inner(theme, item, first, last, Some(chevron), None, trailing)
+}
+
+pub fn connected_row_with_chevron_progress<'a, M: Clone + 'a>(
+    theme: &UiTheme,
+    item: ConnectedRow<'a, M>,
+    first: bool,
+    last: bool,
+    chevron_progress: f32,
+    trailing: Option<Element<'a, M>>,
+) -> Element<'a, M> {
+    connected_row_inner(
+        theme,
+        item,
+        first,
+        last,
+        None,
+        Some(chevron_progress),
+        trailing,
+    )
+}
+
+fn connected_row_inner<'a, M: Clone + 'a>(
+    theme: &UiTheme,
+    item: ConnectedRow<'a, M>,
+    first: bool,
+    last: bool,
+    chevron: Option<IconKind>,
+    chevron_progress: Option<f32>,
+    trailing: Option<Element<'a, M>>,
+) -> Element<'a, M> {
     let enabled = item.on_press.is_some();
     let base_bg = theme.surface_container();
     let hover_bg = if item.danger {
@@ -203,7 +234,11 @@ pub fn connected_row_with_trailing<'a, M: Clone + 'a>(
     if let Some(extra) = trailing {
         content = content.push(extra);
     }
-    content = content.push(icon(chevron, 14.0, trailing_fg));
+    if let Some(progress) = chevron_progress {
+        content = content.push(chevron_rotated(14.0, trailing_fg, progress));
+    } else if let Some(kind) = chevron {
+        content = content.push(icon(kind, 14.0, trailing_fg));
+    }
 
     let mut btn = button(content)
         .width(Length::Fill)

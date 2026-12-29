@@ -216,54 +216,97 @@ pub struct FontHints {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BezierCurve(pub [f32; 4]);
+pub struct BezierCurve {
+    // Up to two cubic segments matching Qt's QEasingCurve::addCubicBezierSegment list.
+    segments: [[f32; 6]; 2],
+    count: u8,
+}
 
 impl BezierCurve {
+    #[must_use]
     pub const fn new(cx1: f32, cy1: f32, cx2: f32, cy2: f32) -> Self {
-        Self([cx1, cy1, cx2, cy2])
+        Self {
+            segments: [[cx1, cy1, cx2, cy2, 1.0, 1.0], [0.0; 6]],
+            count: 1,
+        }
+    }
+
+    #[must_use]
+    pub const fn two_segment(first: [f32; 6], second: [f32; 6]) -> Self {
+        Self {
+            segments: [first, second],
+            count: 2,
+        }
     }
 
     #[must_use]
     pub fn from_qt_array(raw: &[f32]) -> Option<Self> {
+        if raw.len() == 12 {
+            if raw.iter().any(|v| !v.is_finite()) {
+                return None;
+            }
+            let clamp_seg = |s: &[f32], end_x: f32, end_y: f32| {
+                [
+                    s[0].clamp(0.0, 1.0),
+                    s[1].clamp(-0.5, 2.0),
+                    s[2].clamp(0.0, 1.0),
+                    s[3].clamp(-0.5, 2.0),
+                    end_x,
+                    end_y,
+                ]
+            };
+            let mx = raw[4];
+            let my = raw[5].clamp(-0.5, 2.0);
+            let ex = raw[10];
+            let ey = raw[11].clamp(-0.5, 2.0);
+            if mx <= 0.0 || mx >= ex || (ex - 1.0).abs() > 1e-3 {
+                return None;
+            }
+            return Some(Self::two_segment(
+                clamp_seg(&raw[..6], mx, my),
+                clamp_seg(&raw[6..12], 1.0, ey),
+            ));
+        }
+        if raw.len() > 6 {
+            return None;
+        }
         let [cx1, cy1, cx2, cy2, ..] = raw else {
             return None;
         };
         if !cx1.is_finite() || !cy1.is_finite() || !cx2.is_finite() || !cy2.is_finite() {
             return None;
         }
-        Some(Self([
+        Some(Self::new(
             cx1.clamp(0.0, 1.0),
             cy1.clamp(-0.5, 2.0),
             cx2.clamp(0.0, 1.0),
             cy2.clamp(-0.5, 2.0),
-        ]))
+        ))
     }
 
-    #[must_use]
-    pub fn sample(&self, t: f32) -> f32 {
-        if !t.is_finite() || t <= 0.0 {
-            return 0.0;
-        }
-        if t >= 1.0 {
-            return 1.0;
-        }
-        let [cx1, cy1, cx2, cy2] = self.0;
-        let bezier = |u: f32, p1: f32, p2: f32| {
+    fn sample_segment(start: (f32, f32), seg: [f32; 6], t: f32) -> f32 {
+        let (x0, y0) = start;
+        let [cx1, cy1, cx2, cy2, x3, y3] = seg;
+        let bezier = |u: f32, p0: f32, p1: f32, p2: f32, p3: f32| {
             let inv = 1.0 - u;
-            3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u
+            inv * inv * inv * p0
+                + 3.0 * inv * inv * u * p1
+                + 3.0 * inv * u * u * p2
+                + u * u * u * p3
         };
-        let bezier_dx = |u: f32, p1: f32, p2: f32| {
+        let bezier_dx = |u: f32| {
             let inv = 1.0 - u;
-            3.0 * inv * inv * p1 + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (1.0 - p2)
+            3.0 * inv * inv * (cx1 - x0) + 6.0 * inv * u * (cx2 - cx1) + 3.0 * u * u * (x3 - cx2)
         };
 
-        let mut u = t;
+        let span = (x3 - x0).max(1e-5);
+        let mut u = ((t - x0) / span).clamp(0.0, 1.0);
         for _ in 0..8 {
-            let err = bezier(u, cx1, cx2) - t;
+            let err = bezier(u, x0, cx1, cx2, x3) - t;
             if err.abs() < 1e-5 {
-                return bezier(u, cy1, cy2).clamp(-0.5, 2.0);
+                return bezier(u, y0, cy1, cy2, y3).clamp(-0.5, 2.0);
             }
-            let dx = bezier_dx(u, cx1, cx2);
+            let dx = bezier_dx(u);
             if dx.abs() < 1e-5 {
                 break;
             }
@@ -271,9 +314,8 @@ impl BezierCurve {
         }
 
         let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
-        u = t;
         for _ in 0..12 {
-            let x = bezier(u, cx1, cx2);
+            let x = bezier(u, x0, cx1, cx2, x3);
             if (x - t).abs() < 1e-5 {
                 break;
             }
@@ -284,12 +326,52 @@ impl BezierCurve {
             }
             u = 0.5 * (lo + hi);
         }
-        bezier(u, cy1, cy2).clamp(-0.5, 2.0)
+        bezier(u, y0, cy1, cy2, y3).clamp(-0.5, 2.0)
     }
+
+    #[must_use]
+    pub fn sample(&self, t: f32) -> f32 {
+        if !t.is_finite() || t <= 0.0 {
+            return 0.0;
+        }
+        if t >= 1.0 {
+            return 1.0;
+        }
+        if self.count == 2 && t > self.segments[0][4] {
+            let start = (self.segments[0][4], self.segments[0][5]);
+            return Self::sample_segment(start, self.segments[1], t);
+        }
+        Self::sample_segment((0.0, 0.0), self.segments[0], t)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimType {
+    StandardSmall,
+    Standard,
+    StandardLarge,
+    StandardExtraLarge,
+    EmphasizedSmall,
+    Emphasized,
+    EmphasizedLarge,
+    EmphasizedExtraLarge,
+    FastSpatial,
+    DefaultSpatial,
+    SlowSpatial,
+    FastEffects,
+    DefaultEffects,
+    SlowEffects,
+    Color,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MotionCurves {
+    pub emphasized: BezierCurve,
+    pub emphasized_accel: BezierCurve,
+    pub emphasized_decel: BezierCurve,
+    pub standard: BezierCurve,
+    pub standard_accel: BezierCurve,
+    pub standard_decel: BezierCurve,
     pub expressive_default_spatial: BezierCurve,
     pub expressive_fast_spatial: BezierCurve,
     pub expressive_slow_spatial: BezierCurve,
@@ -301,18 +383,31 @@ pub struct MotionCurves {
 impl Default for MotionCurves {
     fn default() -> Self {
         Self {
-            expressive_default_spatial: BezierCurve::new(0.05, 0.90, 0.10, 1.05),
-            expressive_fast_spatial: BezierCurve::new(0.10, 0.95, 0.15, 1.08),
-            expressive_slow_spatial: BezierCurve::new(0.05, 0.85, 0.10, 1.02),
-            expressive_default_effects: BezierCurve::new(0.16, 1.00, 0.30, 1.00),
-            expressive_fast_effects: BezierCurve::new(0.20, 0.90, 0.30, 1.00),
-            expressive_slow_effects: BezierCurve::new(0.15, 1.00, 0.25, 1.00),
+            emphasized: BezierCurve::two_segment(
+                [0.05, 0.0, 2.0 / 15.0, 0.06, 1.0 / 6.0, 0.4],
+                [5.0 / 24.0, 0.82, 0.25, 1.0, 1.0, 1.0],
+            ),
+            emphasized_accel: BezierCurve::new(0.3, 0.0, 0.8, 0.15),
+            emphasized_decel: BezierCurve::new(0.05, 0.7, 0.1, 1.0),
+            standard: BezierCurve::new(0.2, 0.0, 0.0, 1.0),
+            standard_accel: BezierCurve::new(0.3, 0.0, 1.0, 1.0),
+            standard_decel: BezierCurve::new(0.0, 0.0, 0.0, 1.0),
+            expressive_fast_spatial: BezierCurve::new(0.42, 1.67, 0.21, 0.9),
+            expressive_default_spatial: BezierCurve::new(0.38, 1.21, 0.22, 1.0),
+            expressive_slow_spatial: BezierCurve::new(0.39, 1.29, 0.35, 0.98),
+            expressive_fast_effects: BezierCurve::new(0.31, 0.94, 0.34, 1.0),
+            expressive_default_effects: BezierCurve::new(0.34, 0.8, 0.34, 1.0),
+            expressive_slow_effects: BezierCurve::new(0.34, 0.88, 0.34, 1.0),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MotionDurations {
+    pub small: u32,
+    pub normal: u32,
+    pub large: u32,
+    pub extra_large: u32,
     pub expressive_default_spatial: u32,
     pub expressive_fast_spatial: u32,
     pub expressive_slow_spatial: u32,
@@ -324,15 +419,77 @@ pub struct MotionDurations {
 impl Default for MotionDurations {
     fn default() -> Self {
         Self {
-            expressive_default_spatial: 520,
-            expressive_fast_spatial: 360,
-            expressive_slow_spatial: 680,
-            expressive_default_effects: 220,
-            expressive_fast_effects: 160,
-            expressive_slow_effects: 320,
+            small: 200,
+            normal: 400,
+            large: 600,
+            extra_large: 1000,
+            expressive_fast_spatial: 350,
+            expressive_default_spatial: 500,
+            expressive_slow_spatial: 650,
+            expressive_fast_effects: 150,
+            expressive_default_effects: 200,
+            expressive_slow_effects: 300,
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoundingTokens {
+    pub extra_small: f32,
+    pub small: f32,
+    pub medium: f32,
+    pub large: f32,
+    pub large_increased: f32,
+    pub extra_large: f32,
+    pub extra_large_increased: f32,
+    pub extra_extra_large: f32,
+    pub full: f32,
+}
+
+impl Default for RoundingTokens {
+    fn default() -> Self {
+        Self {
+            extra_small: 4.0,
+            small: 8.0,
+            medium: 12.0,
+            large: 16.0,
+            large_increased: 20.0,
+            extra_large: 28.0,
+            extra_large_increased: 32.0,
+            extra_extra_large: 48.0,
+            full: 999.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpacingTokens {
+    pub extra_small: f32,
+    pub small: f32,
+    pub medium: f32,
+    pub large: f32,
+    pub large_increased: f32,
+    pub extra_large: f32,
+    pub extra_large_increased: f32,
+    pub extra_extra_large: f32,
+}
+
+impl Default for SpacingTokens {
+    fn default() -> Self {
+        Self {
+            extra_small: 4.0,
+            small: 8.0,
+            medium: 12.0,
+            large: 16.0,
+            large_increased: 20.0,
+            extra_large: 28.0,
+            extra_large_increased: 32.0,
+            extra_extra_large: 48.0,
+        }
+    }
+}
+
+pub type PaddingTokens = SpacingTokens;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimHints {
@@ -361,12 +518,54 @@ impl AnimHints {
         }
         (base_ms as f32 / 1000.0) * self.scale.clamp(0.1, 3.0)
     }
+
+    #[must_use]
+    pub fn spec(&self, anim_type: AnimType) -> (f32, BezierCurve) {
+        let (ms, curve) = match anim_type {
+            AnimType::StandardSmall => (self.durations.small, self.curves.standard),
+            AnimType::Standard => (self.durations.normal, self.curves.standard),
+            AnimType::StandardLarge => (self.durations.large, self.curves.standard),
+            AnimType::StandardExtraLarge => (self.durations.extra_large, self.curves.standard),
+            AnimType::EmphasizedSmall => (self.durations.small, self.curves.emphasized),
+            AnimType::Emphasized => (self.durations.normal, self.curves.emphasized),
+            AnimType::EmphasizedLarge => (self.durations.large, self.curves.emphasized),
+            AnimType::EmphasizedExtraLarge => (self.durations.extra_large, self.curves.emphasized),
+            AnimType::FastSpatial => (
+                self.durations.expressive_fast_spatial,
+                self.curves.expressive_fast_spatial,
+            ),
+            AnimType::DefaultSpatial => (
+                self.durations.expressive_default_spatial,
+                self.curves.expressive_default_spatial,
+            ),
+            AnimType::SlowSpatial => (
+                self.durations.expressive_slow_spatial,
+                self.curves.expressive_slow_spatial,
+            ),
+            AnimType::FastEffects => (
+                self.durations.expressive_fast_effects,
+                self.curves.expressive_fast_effects,
+            ),
+            AnimType::DefaultEffects => (
+                self.durations.expressive_default_effects,
+                self.curves.expressive_default_effects,
+            ),
+            AnimType::SlowEffects | AnimType::Color => (
+                self.durations.expressive_slow_effects,
+                self.curves.expressive_slow_effects,
+            ),
+        };
+        (self.effective_duration_s(ms), curve)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AppearanceHints {
     pub fonts: FontHints,
     pub anim: AnimHints,
+    pub rounding: RoundingTokens,
+    pub spacing: SpacingTokens,
+    pub padding: PaddingTokens,
 }
 
 fn deserialize_opt<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
@@ -448,11 +647,29 @@ struct RawTokensAppearance {
     curves: Option<RawTokenCurves>,
     #[serde(rename = "animDurations", deserialize_with = "deserialize_opt")]
     anim_durations: Option<RawTokenDurations>,
+    #[serde(deserialize_with = "deserialize_opt")]
+    rounding: Option<RawTokenMetrics>,
+    #[serde(deserialize_with = "deserialize_opt")]
+    spacing: Option<RawTokenMetrics>,
+    #[serde(deserialize_with = "deserialize_opt")]
+    padding: Option<RawTokenMetrics>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RawTokenCurves {
+    #[serde(deserialize_with = "deserialize_opt")]
+    emphasized: Option<Vec<f32>>,
+    #[serde(rename = "emphasizedAccel", deserialize_with = "deserialize_opt")]
+    emphasized_accel: Option<Vec<f32>>,
+    #[serde(rename = "emphasizedDecel", deserialize_with = "deserialize_opt")]
+    emphasized_decel: Option<Vec<f32>>,
+    #[serde(deserialize_with = "deserialize_opt")]
+    standard: Option<Vec<f32>>,
+    #[serde(rename = "standardAccel", deserialize_with = "deserialize_opt")]
+    standard_accel: Option<Vec<f32>>,
+    #[serde(rename = "standardDecel", deserialize_with = "deserialize_opt")]
+    standard_decel: Option<Vec<f32>>,
     #[serde(
         rename = "expressiveDefaultSpatial",
         deserialize_with = "deserialize_opt"
@@ -476,6 +693,14 @@ struct RawTokenCurves {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RawTokenDurations {
+    #[serde(deserialize_with = "deserialize_opt")]
+    small: Option<f32>,
+    #[serde(deserialize_with = "deserialize_opt")]
+    normal: Option<f32>,
+    #[serde(deserialize_with = "deserialize_opt")]
+    large: Option<f32>,
+    #[serde(rename = "extraLarge", deserialize_with = "deserialize_opt")]
+    extra_large: Option<f32>,
     #[serde(
         rename = "expressiveDefaultSpatial",
         deserialize_with = "deserialize_opt"
@@ -494,6 +719,46 @@ struct RawTokenDurations {
     expressive_fast_effects: Option<f32>,
     #[serde(rename = "expressiveSlowEffects", deserialize_with = "deserialize_opt")]
     expressive_slow_effects: Option<f32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawTokenMetrics {
+    #[serde(rename = "extraSmall", deserialize_with = "deserialize_opt")]
+    extra_small: Option<f32>,
+    #[serde(deserialize_with = "deserialize_opt")]
+    small: Option<f32>,
+    #[serde(deserialize_with = "deserialize_opt")]
+    medium: Option<f32>,
+    #[serde(deserialize_with = "deserialize_opt")]
+    large: Option<f32>,
+    #[serde(rename = "largeIncreased", deserialize_with = "deserialize_opt")]
+    large_increased: Option<f32>,
+    #[serde(rename = "extraLarge", deserialize_with = "deserialize_opt")]
+    extra_large: Option<f32>,
+    #[serde(rename = "extraLargeIncreased", deserialize_with = "deserialize_opt")]
+    extra_large_increased: Option<f32>,
+    #[serde(rename = "extraExtraLarge", deserialize_with = "deserialize_opt")]
+    extra_extra_large: Option<f32>,
+    #[serde(deserialize_with = "deserialize_opt")]
+    full: Option<f32>,
+}
+
+fn clamp_metric_px(raw: Option<f32>, fallback: f32, max: f32) -> f32 {
+    raw.filter(|v| v.is_finite() && *v >= 0.0)
+        .map_or(fallback, |v| v.clamp(0.0, max))
+}
+
+fn apply_spacing_tokens(slot: &mut SpacingTokens, raw: RawTokenMetrics) {
+    slot.extra_small = clamp_metric_px(raw.extra_small, slot.extra_small, 256.0);
+    slot.small = clamp_metric_px(raw.small, slot.small, 256.0);
+    slot.medium = clamp_metric_px(raw.medium, slot.medium, 256.0);
+    slot.large = clamp_metric_px(raw.large, slot.large, 256.0);
+    slot.large_increased = clamp_metric_px(raw.large_increased, slot.large_increased, 256.0);
+    slot.extra_large = clamp_metric_px(raw.extra_large, slot.extra_large, 256.0);
+    slot.extra_large_increased =
+        clamp_metric_px(raw.extra_large_increased, slot.extra_large_increased, 256.0);
+    slot.extra_extra_large = clamp_metric_px(raw.extra_extra_large, slot.extra_extra_large, 256.0);
 }
 
 #[derive(Deserialize, Default)]
@@ -574,6 +839,9 @@ impl AppearanceHints {
             ..Default::default()
         };
         let mut anim = AnimHints::default();
+        let mut rounding = RoundingTokens::default();
+        let mut spacing = SpacingTokens::default();
+        let mut padding = PaddingTokens::default();
 
         if let Ok(raw) = read_bounded(kdeglobals_path, MAX_STATE_BYTES) {
             let mut in_general = false;
@@ -613,6 +881,12 @@ impl AppearanceHints {
             }
             if let Some(app_tok) = parsed.appearance {
                 if let Some(c) = app_tok.curves {
+                    apply_curve(&mut anim.curves.emphasized, c.emphasized);
+                    apply_curve(&mut anim.curves.emphasized_accel, c.emphasized_accel);
+                    apply_curve(&mut anim.curves.emphasized_decel, c.emphasized_decel);
+                    apply_curve(&mut anim.curves.standard, c.standard);
+                    apply_curve(&mut anim.curves.standard_accel, c.standard_accel);
+                    apply_curve(&mut anim.curves.standard_decel, c.standard_decel);
                     apply_curve(
                         &mut anim.curves.expressive_default_spatial,
                         c.expressive_default_spatial,
@@ -639,6 +913,11 @@ impl AppearanceHints {
                     );
                 }
                 if let Some(d) = app_tok.anim_durations {
+                    anim.durations.small = clamp_duration_ms(d.small, anim.durations.small);
+                    anim.durations.normal = clamp_duration_ms(d.normal, anim.durations.normal);
+                    anim.durations.large = clamp_duration_ms(d.large, anim.durations.large);
+                    anim.durations.extra_large =
+                        clamp_duration_ms(d.extra_large, anim.durations.extra_large);
                     anim.durations.expressive_default_spatial = clamp_duration_ms(
                         d.expressive_default_spatial,
                         anim.durations.expressive_default_spatial,
@@ -663,6 +942,31 @@ impl AppearanceHints {
                         d.expressive_slow_effects,
                         anim.durations.expressive_slow_effects,
                     );
+                }
+                if let Some(r) = app_tok.rounding {
+                    rounding.extra_small =
+                        clamp_metric_px(r.extra_small, rounding.extra_small, 256.0);
+                    rounding.small = clamp_metric_px(r.small, rounding.small, 256.0);
+                    rounding.medium = clamp_metric_px(r.medium, rounding.medium, 256.0);
+                    rounding.large = clamp_metric_px(r.large, rounding.large, 256.0);
+                    rounding.large_increased =
+                        clamp_metric_px(r.large_increased, rounding.large_increased, 256.0);
+                    rounding.extra_large =
+                        clamp_metric_px(r.extra_large, rounding.extra_large, 256.0);
+                    rounding.extra_large_increased = clamp_metric_px(
+                        r.extra_large_increased,
+                        rounding.extra_large_increased,
+                        256.0,
+                    );
+                    rounding.extra_extra_large =
+                        clamp_metric_px(r.extra_extra_large, rounding.extra_extra_large, 256.0);
+                    rounding.full = clamp_metric_px(r.full, rounding.full, 9999.0);
+                }
+                if let Some(s) = app_tok.spacing {
+                    apply_spacing_tokens(&mut spacing, s);
+                }
+                if let Some(p) = app_tok.padding {
+                    apply_spacing_tokens(&mut padding, p);
                 }
             }
         }
@@ -714,7 +1018,13 @@ impl AppearanceHints {
                 }
             }
         }
-        Self { fonts, anim }
+        Self {
+            fonts,
+            anim,
+            rounding,
+            spacing,
+            padding,
+        }
     }
 }
 
@@ -1052,6 +1362,19 @@ mod tests {
         }
         assert!(BezierCurve::from_qt_array(&[0.1, 0.2, 0.3]).is_none());
         assert!(BezierCurve::from_qt_array(&[f32::NAN, 0.2, 0.3, 1.0]).is_none());
+        assert!(
+            BezierCurve::from_qt_array(&[
+                0.1, 0.2, 0.3, 0.4, 0.8, 0.5, 0.5, 0.6, 0.7, 0.8, 0.5, 1.0
+            ])
+            .is_none()
+        );
+        assert!(
+            BezierCurve::from_qt_array(&[
+                0.1, 0.2, 0.3, 0.4, 0.5, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.0, 0.1, 0.2, 0.3, 0.4,
+                1.0, 1.0
+            ])
+            .is_none()
+        );
 
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1069,7 +1392,7 @@ mod tests {
         let tokens = dir.0.join("shell-tokens.json");
         let _ = std::fs::write(
             &tokens,
-            r#"{"appearance":{"curves":{"expressiveFastSpatial":"bad","expressiveDefaultEffects":[0.2,0.9,0.3,1.0,1.0,1.0]},"animDurations":{"expressiveFastSpatial":400,"expressiveSlowSpatial":99999}}}"#,
+            r#"{"appearance":{"curves":{"expressiveFastSpatial":"bad","expressiveDefaultEffects":[0.2,0.9,0.3,1.0,1.0,1.0],"emphasized":[0.05,0,0.133,0.06,0.167,0.4,0.208,0.82,0.25,1,1,1]},"animDurations":{"small":180,"expressiveFastSpatial":400,"expressiveSlowSpatial":99999},"rounding":{"small":10,"full":500},"padding":{"extraExtraLarge":30}}}"#,
         );
         let app = AppearanceHints::load_system_or_default(
             Path::new("/nonexistent/kde"),
@@ -1084,11 +1407,21 @@ mod tests {
             app.anim.curves.expressive_default_effects,
             BezierCurve::new(0.2, 0.9, 0.3, 1.0)
         );
+        assert!((app.anim.curves.emphasized.sample(0.167) - 0.4).abs() < 0.01);
+        assert!(app.anim.curves.emphasized.sample(0.5) > 0.85);
+        assert_eq!(app.anim.durations.small, 180);
         assert_eq!(app.anim.durations.expressive_fast_spatial, 400);
         assert_eq!(app.anim.durations.expressive_slow_spatial, 2000);
+        assert_eq!(app.rounding.small, 10.0);
+        assert_eq!(app.rounding.full, 500.0);
+        assert_eq!(app.padding.extra_extra_large, 30.0);
+        let (spec_dur, spec_curve) = app.anim.spec(AnimType::StandardSmall);
+        assert!((spec_dur - 0.18).abs() < 0.001);
+        assert_eq!(spec_curve, app.anim.curves.standard);
         assert!((app.anim.effective_duration_s(400) - 0.4).abs() < 0.001);
         let mut disabled = app.anim;
         disabled.enabled = false;
         assert_eq!(disabled.effective_duration_s(400), 0.0);
+        assert_eq!(disabled.spec(AnimType::FastSpatial).0, 0.0);
     }
 }

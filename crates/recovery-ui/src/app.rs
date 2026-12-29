@@ -9,7 +9,7 @@ use recovery_core::context::RecoveryPaths;
 use recovery_core::doctor::{self, DoctorReport};
 use recovery_core::ledger::{self, LedgerSnapshot, UnitStatus};
 use recovery_core::logs::{self, LogEntry, LogGroupBy, LogSummary};
-use recovery_core::theme::{self as core_theme, AppearanceHints, Scheme, ThemeStamp};
+use recovery_core::theme::{self as core_theme, AnimType, AppearanceHints, Scheme, ThemeStamp};
 
 use crate::components::background_shapes::ShapeField;
 use crate::components::motion::AnimValue;
@@ -115,12 +115,20 @@ pub struct RecoveryApp {
     pub system_status: Option<String>,
     pub system_manual_cmd: Option<String>,
     pub system_dialog: Option<SystemDialog>,
+    pub modal_closing: bool,
     pub home_badge_scale: AnimValue,
     pub home_badge_color_t: AnimValue,
     pub home_prev_colors: (Color, Color, Color),
     pub doctor_ring_ratio: AnimValue,
+    pub doctor_spinner_phase: f32,
+    doctor_check_chevrons: HashMap<String, AnimValue>,
+    doctor_fix_chevrons: HashMap<String, AnimValue>,
     pub modal_scrim: AnimValue,
     pub modal_progress: AnimValue,
+    pub page_transition: AnimValue,
+    pub page_dir: f32,
+    pub prev_tab: Tab,
+    pub nav_active_t: AnimValue,
     pub bg_shapes: ShapeField,
     pub home_shape_phase: f32,
     last_frame: Option<Instant>,
@@ -197,12 +205,20 @@ impl RecoveryApp {
             system_status: None,
             system_manual_cmd: None,
             system_dialog: None,
+            modal_closing: false,
             home_badge_scale: AnimValue::snapped(1.0),
             home_badge_color_t: AnimValue::snapped(1.0),
             home_prev_colors: initial_colors,
             doctor_ring_ratio: AnimValue::snapped(0.0),
+            doctor_spinner_phase: 0.0,
+            doctor_check_chevrons: HashMap::new(),
+            doctor_fix_chevrons: HashMap::new(),
             modal_scrim: AnimValue::snapped(0.0),
             modal_progress: AnimValue::snapped(0.0),
+            page_transition: AnimValue::snapped(1.0),
+            page_dir: 1.0,
+            prev_tab: Tab::Home,
+            nav_active_t: AnimValue::snapped(1.0),
             bg_shapes,
             home_shape_phase: 0.0,
             last_frame: None,
@@ -267,8 +283,58 @@ impl RecoveryApp {
         self.home_badge_scale.is_active()
             || self.home_badge_color_t.is_active()
             || self.doctor_ring_ratio.is_active()
+            || (self.doctor_busy && self.theme.anim_enabled())
+            || self
+                .doctor_check_chevrons
+                .values()
+                .any(AnimValue::is_active)
+            || self.doctor_fix_chevrons.values().any(AnimValue::is_active)
             || self.modal_scrim.is_active()
             || self.modal_progress.is_active()
+            || self.page_transition.is_active()
+            || self.nav_active_t.is_active()
+    }
+
+    #[must_use]
+    pub fn doctor_check_chevron_t(&self, id: &str) -> f32 {
+        self.doctor_check_chevrons.get(id).map_or_else(
+            || {
+                if self.expanded_checks.contains(id) {
+                    1.0
+                } else {
+                    0.0
+                }
+            },
+            AnimValue::value,
+        )
+    }
+
+    #[must_use]
+    pub fn doctor_fix_chevron_t(&self, id: &str) -> f32 {
+        self.doctor_fix_chevrons.get(id).map_or_else(
+            || {
+                if self.expanded_fixes.contains(id) {
+                    1.0
+                } else {
+                    0.0
+                }
+            },
+            AnimValue::value,
+        )
+    }
+
+    fn start_chevron_anim(&mut self, is_fix: bool, id: String, target: f32) {
+        self.prepare_anim();
+        let hints = self.theme.anim_hints();
+        let start_val = 1.0 - target;
+        let map = if is_fix {
+            &mut self.doctor_fix_chevrons
+        } else {
+            &mut self.doctor_check_chevrons
+        };
+        map.entry(id)
+            .or_insert_with(|| AnimValue::snapped(start_val))
+            .start_typed(target, hints, AnimType::FastSpatial);
     }
 
     fn prepare_anim(&mut self) {
@@ -300,17 +366,16 @@ impl RecoveryApp {
     }
 
     fn trigger_home_badge_anim(&mut self, prev_colors: (Color, Color, Color)) {
-        let hints = self.theme.anim_hints();
-        let scale_dur = hints.effective_duration_s(hints.durations.expressive_default_spatial);
-        let scale_curve = hints.curves.expressive_default_spatial;
-        let color_dur = hints.effective_duration_s(hints.durations.expressive_slow_effects);
-        let color_curve = hints.curves.expressive_slow_effects;
         self.prepare_anim();
+        let pop_scale = self.theme.motion().badge_pop_scale;
+        let hints = self.theme.anim_hints();
         self.home_prev_colors = prev_colors;
-        self.home_badge_scale = AnimValue::snapped(0.84);
-        self.home_badge_scale.start(1.0, scale_dur, scale_curve);
+        self.home_badge_scale = AnimValue::snapped(pop_scale);
+        self.home_badge_scale
+            .start_typed(1.0, hints, AnimType::DefaultSpatial);
         self.home_badge_color_t = AnimValue::snapped(0.0);
-        self.home_badge_color_t.start(1.0, color_dur, color_curve);
+        self.home_badge_color_t
+            .start_typed(1.0, hints, AnimType::Color);
     }
 
     fn theme_reload_task(&self) -> Task<Message> {
@@ -408,8 +473,35 @@ impl RecoveryApp {
     }
 
     fn set_route(&mut self, route: Route) {
+        if self.route == route {
+            return;
+        }
+        let old_tab = self.route.top_level();
+        let new_tab = route.top_level();
+        let dir = if old_tab != new_tab {
+            if new_tab.index() > old_tab.index() {
+                1.0
+            } else {
+                -1.0
+            }
+        } else if matches!(route, Route::DoctorArea(_)) {
+            1.0
+        } else {
+            -1.0
+        };
+        self.prepare_anim();
+        let hints = self.theme.anim_hints();
+        self.page_dir = dir;
+        self.page_transition = AnimValue::snapped(0.0);
+        self.page_transition
+            .start_typed(1.0, hints, AnimType::SlowEffects);
+        if old_tab != new_tab {
+            self.prev_tab = old_tab;
+            self.nav_active_t = AnimValue::snapped(0.0);
+            self.nav_active_t
+                .start_typed(1.0, hints, AnimType::DefaultEffects);
+        }
         self.route = route;
-        self.last_frame = None;
         self.copy_status = None;
         self.doctor_status = None;
         self.system_status = None;
@@ -614,14 +706,22 @@ impl RecoveryApp {
                 _ => {}
             },
             Message::ToggleDoctorCheck(id) => {
-                if !self.expanded_checks.remove(&id) {
-                    self.expanded_checks.insert(id);
-                }
+                let target = if self.expanded_checks.remove(&id) {
+                    0.0
+                } else {
+                    self.expanded_checks.insert(id.clone());
+                    1.0
+                };
+                self.start_chevron_anim(false, id, target);
             }
             Message::ToggleDoctorFix(id) => {
-                if !self.expanded_fixes.remove(&id) {
-                    self.expanded_fixes.insert(id);
-                }
+                let target = if self.expanded_fixes.remove(&id) {
+                    0.0
+                } else {
+                    self.expanded_fixes.insert(id.clone());
+                    1.0
+                };
+                self.start_chevron_anim(true, id, target);
             }
             Message::CopyDoctorCommand(cmd) => {
                 if !actions::clipboard_available() {
@@ -741,23 +841,44 @@ impl RecoveryApp {
             }
             Message::OpenSystemDialog(dialog) => {
                 self.terminal_available = actions::terminal_available();
-                let hints = self.theme.anim_hints();
-                let scrim_dur = hints.effective_duration_s(hints.durations.expressive_fast_effects);
-                let scrim_curve = hints.curves.expressive_fast_effects;
-                let slide_dur = hints.effective_duration_s(hints.durations.expressive_fast_spatial);
-                let slide_curve = hints.curves.expressive_fast_spatial;
                 self.prepare_anim();
+                let hints = self.theme.anim_hints();
+                self.modal_closing = false;
                 self.modal_scrim = AnimValue::snapped(0.0);
-                self.modal_scrim.start(1.0, scrim_dur, scrim_curve);
+                self.modal_scrim
+                    .start_typed(1.0, hints, AnimType::FastEffects);
                 self.modal_progress = AnimValue::snapped(0.0);
-                self.modal_progress.start(1.0, slide_dur, slide_curve);
+                self.modal_progress
+                    .start_typed(1.0, hints, AnimType::FastSpatial);
                 self.system_dialog = Some(dialog);
             }
             Message::CloseSystemDialog => {
-                self.system_dialog = None;
+                if self.system_dialog.is_some() && !self.modal_closing {
+                    let (exit_dur, _) = self.theme.anim_spec(AnimType::FastEffects);
+                    if exit_dur <= 0.0 {
+                        self.system_dialog = None;
+                        self.modal_closing = false;
+                    } else {
+                        self.prepare_anim();
+                        let hints = self.theme.anim_hints();
+                        self.modal_closing = true;
+                        self.modal_scrim
+                            .start_typed(0.0, hints, AnimType::FastEffects);
+                        self.modal_progress
+                            .start_typed(0.0, hints, AnimType::FastEffects);
+                        if !self.modal_scrim.is_active() && !self.modal_progress.is_active() {
+                            self.system_dialog = None;
+                            self.modal_closing = false;
+                        }
+                    }
+                }
             }
             Message::ConfirmSystemDialog(dialog) => {
+                if self.modal_closing {
+                    return Task::none();
+                }
                 self.system_dialog = None;
+                self.modal_closing = false;
                 self.system_manual_cmd = None;
                 match dialog {
                     SystemDialog::Kill => {
@@ -872,20 +993,38 @@ impl RecoveryApp {
             Message::Frame(now) => {
                 if let Some(prev) = self.last_frame {
                     let dt = now.duration_since(prev).as_secs_f32().clamp(0.0, 0.1);
+                    let motion = self.theme.motion();
                     if self.route.top_level() == Tab::Home
                         && self.is_running()
                         && self.theme.anim_enabled()
                     {
                         let speed = self.theme.anim_speed();
                         self.bg_shapes.step(dt * speed);
-                        self.home_shape_phase = (self.home_shape_phase + dt * speed * 0.22)
+                        self.home_shape_phase = (self.home_shape_phase
+                            + dt * speed * motion.bg_shape_speed)
                             .rem_euclid(CYCLE_SHAPE_COUNT as f32);
+                    }
+                    if self.doctor_busy && self.theme.anim_enabled() {
+                        let speed = self.theme.anim_speed();
+                        self.doctor_spinner_phase = (self.doctor_spinner_phase
+                            + dt * speed * motion.spinner_speed)
+                            .rem_euclid(1.0);
                     }
                     self.home_badge_scale.tick(dt);
                     self.home_badge_color_t.tick(dt);
                     self.doctor_ring_ratio.tick(dt);
-                    self.modal_scrim.tick(dt);
-                    self.modal_progress.tick(dt);
+                    tick_chevron_map(&mut self.doctor_check_chevrons, dt);
+                    tick_chevron_map(&mut self.doctor_fix_chevrons, dt);
+                    let scrim_active = self.modal_scrim.tick(dt);
+                    let modal_active = self.modal_progress.tick(dt);
+                    if self.modal_closing && !scrim_active && !modal_active {
+                        self.system_dialog = None;
+                        self.modal_closing = false;
+                    }
+                    self.page_transition.tick(dt);
+                    if !self.nav_active_t.tick(dt) {
+                        self.prev_tab = self.route.top_level();
+                    }
                 }
                 self.last_frame = Some(now);
             }
@@ -947,12 +1086,10 @@ impl RecoveryApp {
                 self.doctor = Some(report);
                 if let Some(loaded) = &self.doctor {
                     let target = loaded.summary.health_ratio();
-                    let hints = self.theme.anim_hints();
-                    let dur =
-                        hints.effective_duration_s(hints.durations.expressive_default_effects);
-                    let curve = hints.curves.expressive_default_effects;
                     self.prepare_anim();
-                    self.doctor_ring_ratio.start(target, dur, curve);
+                    let hints = self.theme.anim_hints();
+                    self.doctor_ring_ratio
+                        .start_typed(target, hints, AnimType::DefaultEffects);
                 }
             }
             Message::DoctorLoaded(req_id, Err(err)) => {
@@ -988,11 +1125,51 @@ impl RecoveryApp {
 
     pub fn view(&self) -> Element<'_, Message> {
         let t = &self.theme;
-        let main_view: Element<'_, Message> = self.route.view(self);
+        let motion = t.motion();
+        let page_t = self.page_transition.value().clamp(0.0, 1.0);
+        let slide = (1.0 - page_t) * motion.page_slide_px;
+        let (pad_top, pad_bottom) = if self.page_dir >= 0.0 {
+            (slide, 0.0)
+        } else {
+            (0.0, slide)
+        };
+        let main_view: Element<'_, Message> = container(self.route.view(self))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding {
+                top: pad_top,
+                right: 0.0,
+                bottom: pad_bottom,
+                left: 0.0,
+            })
+            .into();
 
         let pane_bg = t.surface();
         let shell_bg = t.surface_container_low();
-        let content_pane = container(main_view)
+        let content_inner: Element<'_, Message> = if page_t < 0.999 {
+            let veil = Color {
+                a: (1.0 - page_t) * motion.page_veil_alpha,
+                ..pane_bg
+            };
+            stack![
+                main_view,
+                container(
+                    iced::widget::Space::new()
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(veil.into()),
+                    ..Default::default()
+                })
+            ]
+            .into()
+        } else {
+            main_view
+        };
+        let content_pane = container(content_inner)
             .width(Length::Fill)
             .height(Length::Fill)
             .clip(true)
@@ -1007,7 +1184,13 @@ impl RecoveryApp {
 
         let base = container(
             row![
-                sidebar(t, self.route.top_level(), self.window_width),
+                sidebar(
+                    t,
+                    self.route.top_level(),
+                    self.prev_tab,
+                    self.nav_active_t.value(),
+                    self.window_width,
+                ),
                 container(content_pane)
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -1033,5 +1216,40 @@ impl RecoveryApp {
         } else {
             base.into()
         }
+    }
+}
+
+fn tick_chevron_map(map: &mut HashMap<String, AnimValue>, dt: f32) {
+    map.retain(|_, anim| anim.tick(dt) || anim.value() > 0.001);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tick_chevron_map_prunes_settled_collapsed_entries() {
+        let mut map = HashMap::new();
+        let curve = recovery_core::theme::BezierCurve::new(0.0, 0.0, 1.0, 1.0);
+        let mut open = AnimValue::snapped(0.0);
+        open.start(1.0, 0.1, curve);
+        let mut close = AnimValue::snapped(1.0);
+        close.start(0.0, 0.1, curve);
+        map.insert("open".into(), open);
+        map.insert("close".into(), close);
+
+        tick_chevron_map(&mut map, 0.2);
+        assert!(map.contains_key("open"));
+        assert!(!map.contains_key("close"));
+    }
+
+    #[test]
+    fn close_system_dialog_before_first_frame_does_not_stick() {
+        let curve = recovery_core::theme::BezierCurve::new(0.0, 0.0, 1.0, 1.0);
+        let mut scrim = AnimValue::snapped(0.0);
+        let mut progress = AnimValue::snapped(0.0);
+        scrim.start(0.0, 0.15, curve);
+        progress.start(0.0, 0.15, curve);
+        assert!(!scrim.is_active() && !progress.is_active());
     }
 }

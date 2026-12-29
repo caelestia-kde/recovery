@@ -10,10 +10,10 @@ use recovery_core::doctor::{
 use crate::app::{Message, RecoveryApp};
 use crate::components::buttons::{ButtonVariant, filter_chip, icon_text_button, text_button};
 use crate::components::common::{centered_message, page_header, pill_badge, with_tooltip};
-use crate::components::icons::{IconKind, icon};
-use crate::components::ring::health_ring;
+use crate::components::icons::{IconKind, chevron_rotated, icon};
+use crate::components::ring::{health_ring, spinner};
 use crate::components::rows::{
-    ConnectedRow, connected_divider, connected_row_with_trailing, connected_section,
+    ConnectedRow, connected_divider, connected_row_with_chevron_progress, connected_section,
     connected_slot_radius,
 };
 use crate::components::sidebar::{CONNECTED_RADIUS, ROW_HORIZONTAL_PADDING};
@@ -49,7 +49,32 @@ pub fn view<'a>(app: &'a RecoveryApp) -> Element<'a, Message> {
     } else if let Some(report) = &app.doctor {
         report_view(app, report)
     } else {
-        centered_message(t, "Running checks...", t.on_surface_variant())
+        let motion = t.motion();
+        let spin = spinner(
+            motion.spinner_size_loading,
+            motion.spinner_stroke,
+            t.primary(),
+            t.surface_container_highest(),
+            app.doctor_spinner_phase,
+            motion,
+        );
+        container(
+            Row::new()
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .push(spin)
+                .push(
+                    text("Running checks...")
+                        .font(t.sans_font())
+                        .size(t.body_size_px())
+                        .color(t.on_surface_variant()),
+                ),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
     };
 
     Column::new()
@@ -206,15 +231,31 @@ fn report_view<'a>(app: &'a RecoveryApp, report: &'a DoctorReport) -> Element<'a
         ));
     }
 
+    let mut headline_row = Row::new().spacing(12).align_y(Alignment::Center).push(
+        text(headline)
+            .font(t.title_font())
+            .size(t.title_size_px() * 1.1)
+            .color(t.on_surface()),
+    );
+    if app.doctor_busy {
+        let motion = t.motion();
+        headline_row = headline_row.push(spinner(
+            motion.spinner_size_hero,
+            motion.spinner_stroke,
+            ring_accent,
+            Color {
+                a: 0.22,
+                ..ring_accent
+            },
+            app.doctor_spinner_phase,
+            motion,
+        ));
+    }
+
     let hero_text = Column::new()
         .spacing(8)
         .width(Length::Fill)
-        .push(
-            text(headline)
-                .font(t.title_font())
-                .size(t.title_size_px() * 1.1)
-                .color(t.on_surface()),
-        )
+        .push(headline_row)
         .push(
             text(subtitle)
                 .font(t.sans_font())
@@ -375,11 +416,7 @@ fn check_card<'a>(
     } else {
         check.title.as_str()
     };
-    let chevron = if expanded {
-        IconKind::ChevronDown
-    } else {
-        IconKind::ChevronRight
-    };
+    let chevron_t = app.doctor_check_chevron_t(&check.id);
 
     let visible = visible_fix(check);
     let badge = if !expanded && let Some(fix) = visible {
@@ -397,7 +434,7 @@ fn check_card<'a>(
         None
     };
 
-    let header_row = connected_row_with_trailing(
+    let header_row = connected_row_with_chevron_progress(
         t,
         ConnectedRow {
             icon: Some(status_icon),
@@ -409,7 +446,7 @@ fn check_card<'a>(
         },
         first,
         last && !expanded,
-        chevron,
+        chevron_t,
         badge,
     );
 
@@ -502,11 +539,7 @@ fn fix_card<'a>(
     let t = &app.theme;
     let expanded = app.expanded_fixes.contains(&check.id);
     let (kind_label, kind_color) = fix_kind_style(t, fix.kind);
-    let chevron = if expanded {
-        IconKind::ChevronDown
-    } else {
-        IconKind::ChevronRight
-    };
+    let chevron_t = app.doctor_fix_chevron_t(&check.id);
     let title = if fix.label.is_empty() {
         "Suggested fix"
     } else {
@@ -519,7 +552,7 @@ fn fix_card<'a>(
     let header_row = Row::new()
         .spacing(10)
         .align_y(Alignment::Center)
-        .push(icon(chevron, 13.0, kind_color))
+        .push(chevron_rotated(13.0, kind_color, chevron_t))
         .push(pill_badge(
             t,
             kind_label.to_owned(),

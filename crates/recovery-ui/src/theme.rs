@@ -3,7 +3,11 @@ use std::sync::{Mutex, OnceLock};
 
 use iced::theme::Palette;
 use iced::{Color, Font, Theme};
-use recovery_core::theme::{AppearanceHints, M3Palette, Scheme, parse_hex_rgba};
+use recovery_core::theme::{
+    AnimType, AppearanceHints, BezierCurve, M3Palette, Scheme, parse_hex_rgba,
+};
+
+use crate::components::motion::MotionTokens;
 
 const DEFAULT_DPI: f32 = 96.0;
 const BASE_TITLE_PT: f32 = 16.0;
@@ -75,6 +79,16 @@ impl UiTheme {
     #[must_use]
     pub fn anim_hints(&self) -> &recovery_core::theme::AnimHints {
         &self.appearance.anim
+    }
+
+    #[must_use]
+    pub fn anim_spec(&self, anim_type: AnimType) -> (f32, BezierCurve) {
+        self.appearance.anim.spec(anim_type)
+    }
+
+    #[must_use]
+    pub fn motion(&self) -> MotionTokens {
+        MotionTokens::from_appearance(&self.appearance)
     }
 
     #[must_use]

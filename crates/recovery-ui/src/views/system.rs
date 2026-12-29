@@ -171,12 +171,13 @@ pub fn confirm_overlay<'a>(app: &'a RecoveryApp, dialog: SystemDialog) -> Elemen
 
     let mut btn_row = Row::new().spacing(12).align_y(Alignment::Center);
 
+    let interactive = !app.modal_closing;
     if let Some(cmd) = copy_cmd {
         btn_row = btn_row.push(text_button(
             t,
             ButtonVariant::Tonal,
             "Copy command",
-            Some(Message::CopySystemCommand(cmd)),
+            interactive.then_some(Message::CopySystemCommand(cmd)),
         ));
     }
 
@@ -184,7 +185,7 @@ pub fn confirm_overlay<'a>(app: &'a RecoveryApp, dialog: SystemDialog) -> Elemen
         t,
         ButtonVariant::Text,
         "Cancel",
-        Some(Message::CloseSystemDialog),
+        interactive.then_some(Message::CloseSystemDialog),
     ));
 
     if let Some(label) = confirm_label {
@@ -192,7 +193,7 @@ pub fn confirm_overlay<'a>(app: &'a RecoveryApp, dialog: SystemDialog) -> Elemen
             t,
             ButtonVariant::Danger,
             label,
-            (!app.system_busy).then_some(Message::ConfirmSystemDialog(dialog)),
+            (interactive && !app.system_busy).then_some(Message::ConfirmSystemDialog(dialog)),
         ));
     }
 
@@ -217,10 +218,11 @@ pub fn confirm_overlay<'a>(app: &'a RecoveryApp, dialog: SystemDialog) -> Elemen
     )
     .on_press(Message::Noop);
 
+    let motion = t.motion();
     let scrim_t = app.modal_scrim.value().clamp(0.0, 1.0);
     let slide_t = app.modal_progress.value();
-    let scrim_alpha = 0.55 * scrim_t;
-    let top_pad = (24.0 + (1.0 - slide_t) * 20.0).max(0.0);
+    let scrim_alpha = motion.modal_scrim_alpha * scrim_t;
+    let top_pad = (24.0 + (1.0 - slide_t) * motion.modal_slide_px).max(0.0);
     let scrim_bg = Color {
         a: scrim_alpha,
         ..t.scrim()
