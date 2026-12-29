@@ -136,7 +136,8 @@ fn report_view<'a>(app: &'a RecoveryApp, report: &'a DoctorReport) -> Element<'a
     let ratio = app.doctor_ring_ratio.value().clamp(0.0, 1.0);
     let pct = (ratio * 100.0).round() as u32;
     let issues = report.summary.issues();
-    let can_auto_fix = has_safe_fixes(report) && !app.doctor_busy;
+    let safe_fixes_available = has_safe_fixes(report);
+    let can_auto_fix = safe_fixes_available && !app.doctor_busy;
 
     let ring_accent = if report.summary.error > 0 {
         t.error()
@@ -171,16 +172,6 @@ fn report_view<'a>(app: &'a RecoveryApp, report: &'a DoctorReport) -> Element<'a
             },
             (!app.doctor_busy).then_some(Message::RunDoctor),
         ))
-        .push(text_button(
-            t,
-            ButtonVariant::Tonal,
-            if app.doctor_dry_run {
-                "Preview safe fixes"
-            } else {
-                "Fix safe issues"
-            },
-            can_auto_fix.then_some(Message::RunDoctorAutoFix),
-        ))
         .push(with_tooltip(
             t,
             filter_chip(
@@ -192,6 +183,19 @@ fn report_view<'a>(app: &'a RecoveryApp, report: &'a DoctorReport) -> Element<'a
             ),
             "Preview fixes without making changes",
         ));
+
+    if safe_fixes_available {
+        hero_actions = hero_actions.push(text_button(
+            t,
+            ButtonVariant::Tonal,
+            if app.doctor_dry_run {
+                "Preview safe fixes"
+            } else {
+                "Fix safe issues"
+            },
+            can_auto_fix.then_some(Message::RunDoctorAutoFix),
+        ));
+    }
 
     if report.summary.skipped > 0 {
         hero_actions = hero_actions.push(pill_badge(
