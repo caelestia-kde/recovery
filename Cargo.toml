@@ -12,7 +12,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.metadata.caelestia]
-min_shell_version = "v3.0.0"
+min_shell_version = "v3.0.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
