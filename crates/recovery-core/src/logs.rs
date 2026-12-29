@@ -10,6 +10,7 @@ use crate::actions::run_bounded_command;
 use crate::context::{MAX_COMMAND_BYTES, RecoveryPaths, validate_unit_name};
 
 const JOURNAL_TIMEOUT: Duration = Duration::from_secs(5);
+const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ENTRIES: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -571,18 +572,51 @@ pub fn summarize_logs(entries: &[LogEntry]) -> LogSummary {
     summary
 }
 
+fn parse_invocation_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 32
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && trimmed.bytes().any(|b| b != b'0')
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn journal_args(unit: &str, invocation_id: Option<&str>) -> Vec<String> {
+    let mut args = vec!["--user".into(), "-u".into(), unit.to_owned()];
+    if let Some(id) = invocation_id.and_then(parse_invocation_id) {
+        args.push(format!("_SYSTEMD_INVOCATION_ID={id}"));
+    }
+    args.extend([
+        "-n".into(),
+        MAX_ENTRIES.to_string(),
+        "--no-pager".into(),
+        "-o".into(),
+        "json".into(),
+    ]);
+    args
+}
+
+async fn current_invocation_id(unit: &str) -> Option<String> {
+    let output = run_bounded_command(
+        "systemctl",
+        &["--user", "show", unit, "--property=InvocationID", "--value"],
+        SYSTEMCTL_TIMEOUT,
+        MAX_COMMAND_BYTES,
+        true,
+    )
+    .await
+    .ok()?;
+    parse_invocation_id(&output.stdout).map(str::to_owned)
+}
+
 pub async fn fetch_journal(paths: &RecoveryPaths) -> Result<Vec<LogEntry>, RecoveryError> {
     let unit = validate_unit_name(&paths.unit)?;
-    let args = [
-        "--user",
-        "-u",
-        unit,
-        "-n",
-        "200",
-        "--no-pager",
-        "-o",
-        "json",
-    ];
+    let invocation_id = current_invocation_id(unit).await;
+    let owned_args = journal_args(unit, invocation_id.as_deref());
+    let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
     let output = run_bounded_command(
         "journalctl",
         &args,
@@ -826,6 +860,28 @@ fn truncate_chars(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_invocation_id_and_builds_scoped_journal_args() {
+        let valid = "3d5cd2f918d241a79c83f8f330a8088a";
+        assert_eq!(parse_invocation_id(&format!("  {valid}\n")), Some(valid));
+        assert_eq!(
+            parse_invocation_id("00000000000000000000000000000000"),
+            None
+        );
+        assert_eq!(parse_invocation_id("not-a-hex-id"), None);
+        assert_eq!(parse_invocation_id(""), None);
+
+        let scoped = journal_args("caelestia-shell.service", Some(valid));
+        assert!(scoped.contains(&format!("_SYSTEMD_INVOCATION_ID={valid}")));
+
+        let fallback = journal_args("caelestia-shell.service", Some("bad"));
+        assert!(
+            !fallback
+                .iter()
+                .any(|arg| arg.starts_with("_SYSTEMD_INVOCATION_ID="))
+        );
+    }
 
     #[test]
     fn strips_ansi_without_allocating_when_clean() {

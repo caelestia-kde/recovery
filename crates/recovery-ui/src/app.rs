@@ -991,9 +991,12 @@ impl RecoveryApp {
                 if verify {
                     // Type=exec restarts return before QML finishes loading; poll after a settle
                     // window so a shell that crashes during startup does not flash green.
-                    return self.verify_unit_status_tasks();
+                    return Task::batch([
+                        self.verify_unit_status_tasks(),
+                        self.refresh_logs_task(),
+                    ]);
                 }
-                return self.refresh_unit_status_task();
+                return Task::batch([self.refresh_unit_status_task(), self.refresh_logs_task()]);
             }
             Message::WindowResized(w, h) => {
                 self.window_width = w;
