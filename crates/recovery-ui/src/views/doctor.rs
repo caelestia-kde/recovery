@@ -41,7 +41,7 @@ pub fn view<'a>(app: &'a RecoveryApp) -> Element<'a, Message> {
         t,
         "Doctor",
         app.doctor_status.as_deref(),
-        Some(recheck_button(app)),
+        app.doctor_error.is_some().then(|| recheck_button(app)),
     );
 
     let body: Element<'a, Message> = if let Some(err) = &app.doctor_error {
